@@ -1,0 +1,266 @@
+// === Settings  ===
+const OPENAI_API_URL = 'https://api.openai.com/v1/chat/completions';
+const MODEL_NAME = 'gpt-4o-mini'; 
+const SLEEP_TIME_MS = 2000; 
+const TARGET_SHEET_NAME = 'Ads Data'; 
+const MAX_HEADER_COLUMNS = 50; 
+
+// ----------------- Утилиты -----------------
+
+function findHeaderIndex(headers, possibleNames) {
+  if (!Array.isArray(headers)) {
+     return -1;
+  }
+  
+  for (let i = 0; i < headers.length; i++) {
+    const h = (headers[i] || '').toString().trim().toLowerCase();
+    if (!h) continue;
+    for (const p of possibleNames) {
+      const lowP = p.toString().trim().toLowerCase();
+      if (h === lowP || h.includes(lowP)) return i;
+    }
+  }
+  return -1;
+}
+
+function parseNumberCell(val) {
+  if (val == null || typeof val === 'number') return val || 0;
+  
+  let s = val.toString().trim();
+  if (s === '') return 0;
+  
+  // Удаляем все, кроме цифр, запятых, точек и знака минус
+  s = s.replace(/[^\d,.\-]/g, '');
+  
+  // Если используется запятая как десятичный разделитель, меняем на точку
+  if (s.includes(',')) {
+      // Это очень простой подход, который работает, если нет тысяч: 100,5 -> 100.5
+      s = s.replace(/,/g, '.'); 
+  }
+  
+  // Убедимся, что остается только одна десятичная точка
+  const firstDot = s.indexOf('.');
+  if (firstDot !== -1) {
+    s = s.slice(0, firstDot + 1) + s.slice(firstDot + 1).replace(/\./g, '');
+  }
+  
+  const num = parseFloat(s);
+  return isNaN(num) ? 0 : num;
+}
+
+// ------------------------------------------
+// ----------------- Основная функция -----------------
+// ------------------------------------------
+
+function generateAISummariesChatGPT() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = spreadsheet.getSheetByName(TARGET_SHEET_NAME); 
+  
+  if (!sheet) {
+    Logger.log(`❌ Ошибка: Лист с именем "${TARGET_SHEET_NAME}" не найден.`);
+    SpreadsheetApp.getUi().alert(`Критическая ошибка: Лист "${TARGET_SHEET_NAME}" не найден. Проверьте имя листа.`);
+    return;
+  }
+
+  const lastRow = sheet.getLastRow();
+  let currentLastCol = sheet.getLastColumn();
+  
+  if (OPENAI_API_KEY.includes('ВАШ_ОТКРЫТЫЙ_КЛЮЧ_OPENAI') || !OPENAI_API_KEY) {
+    Logger.log('❌ Ошибка: Ключ OPENAI_API_KEY не установлен.');
+    SpreadsheetApp.getUi().alert('Установите действительный ключ API в начале скрипта.');
+    return;
+  }
+  
+  if (lastRow < 2 || currentLastCol < 1) { 
+    Logger.log('⚠️ Таблица пуста или содержит только заголовок.');
+    return;
+  }
+
+  // --- УСИЛЕННОЕ ЧТЕНИЕ ЗАГОЛОВКОВ ---
+  let headers = [];
+  try {
+    const headerValues = sheet.getRange(1, 1, 1, Math.min(currentLastCol, MAX_HEADER_COLUMNS)).getValues();
+    
+    if (headerValues && headerValues.length > 0 && Array.isArray(headerValues[0])) {
+        headers = headerValues[0];
+    } else {
+        throw new Error("Invalid header data structure.");
+    }
+  } catch(e) {
+      Logger.log(`❌ КРИТИЧЕСКАЯ ОШИБКА ЧТЕНИЯ ЗАГОЛОВКОВ: ${e.message}`);
+      SpreadsheetApp.getUi().alert('Критическая ошибка: Заголовки не распознаны. Убедитесь, что первая строка листа "Ads Data" не пуста.');
+      return;
+  }
+  // ----------------------------------------------------------------
+
+  // 3. Поиск нужных колонок (УСИЛЕННЫЙ ПОИСК)
+  const campaignIdx = findHeaderIndex(headers, ['campaign name','campaign']);
+  const adIdx       = findHeaderIndex(headers, ['ad name','ad']);
+  const leadsIdx    = findHeaderIndex(headers, ['leads','lead','лиды']); // Добавлен русский вариант
+  const cplIdx      = findHeaderIndex(headers, ['cpl', 'cost per lead']);
+  const amountIdx   = findHeaderIndex(headers, ['amount spent (€)', 'amount spent', 'spend', 'затраты']); // Добавлен русский вариант
+  const imprIdx     = findHeaderIndex(headers, ['impressions']);
+  const clicksIdx   = findHeaderIndex(headers, ['clicks']);
+  const budgetIdx   = findHeaderIndex(headers, ['budget']);
+  let summaryIdx    = findHeaderIndex(headers, ['ai summary','summary', 'резюме']);
+  
+  // >>> ДИАГНОСТИКА: Логируем найденные индексы
+  Logger.log(`
+    --- Индексы колонок ---
+    Campaign Index: ${campaignIdx}
+    Ad Index: ${adIdx}
+    Leads Index: ${leadsIdx}
+    Amount Spent Index: ${amountIdx}
+    Summary Index: ${summaryIdx}
+    -----------------------
+  `);
+
+  let newColIndex; 
+  let rangeColCount = currentLastCol;
+  
+  // 4. Добавление колонки AI Summary, если не найдена
+  if (summaryIdx === -1) {
+    sheet.insertColumnAfter(currentLastCol);
+    newColIndex = currentLastCol + 1;
+    sheet.getRange(1, newColIndex).setValue('AI Summary');
+    summaryIdx = currentLastCol; // 0-based
+    rangeColCount = newColIndex; // Обновляем размер для чтения/записи
+  } else {
+    newColIndex = summaryIdx + 1; // 1-based
+  }
+
+  // 5. Чтение всех данных
+  const rows = sheet.getRange(2, 1, lastRow - 1, rangeColCount).getValues();
+  const summariesToUpdate = []; 
+
+  Logger.log(`🔎 Найдено ${rows.length} строк для обработки...`);
+
+  // 6. Основной цикл обработки
+  for (let r = 0; r < rows.length; r++) {
+    const rowNum = r + 2;
+    const row = rows[r];
+
+    const campaignName = campaignIdx !== -1 ? (row[campaignIdx] || 'N/A') : 'N/A';
+    
+    const existingSummary = (row[newColIndex - 1] || '').toString().trim();
+    if (existingSummary.length > 0 && existingSummary.toLowerCase().indexOf('error') === -1) {
+      summariesToUpdate.push([existingSummary]);
+      Logger.log(`⏭️ Строка ${rowNum} (${campaignName}): Пропущена. Причина: Существует резюме.`);
+      continue;
+    }
+
+    // Если колонка "Amount Spent" не найдена, пропускаем
+    if (amountIdx === -1) {
+        summariesToUpdate.push(["⚠️ Error: Amount Spent column not found."]);
+        Logger.log(`❌ Строка ${rowNum} (${campaignName}): Пропущена. Причина: Колонка "Amount Spent" не найдена (amountIdx = -1).`);
+        continue;
+    }
+
+    const rawAmountValue = row[amountIdx]; // Исходное значение
+    const amountSpent = parseNumberCell(rawAmountValue);
+    
+    // >>> ДИАГНОСТИКА: Логируем значение и результат парсинга
+    Logger.log(`⚙️ Строка ${rowNum} (${campaignName}): Исходное значение Amount Spent: "${rawAmountValue}". Распознано как: ${amountSpent}.`);
+    
+    if (amountSpent <= 0) {
+      summariesToUpdate.push(["⚠️ No data (Amount Spent = 0)"]);
+      Logger.log(`⚠️ Строка ${rowNum} (${campaignName}): Пропущена. Причина: Распознанная сумма затрат (${amountSpent}) <= 0.`);
+      continue; 
+    }
+
+    // Извлечение и подготовка данных
+    const adName = adIdx !== -1 ? (row[adIdx] || 'N/A') : 'N/A';
+    const leads = leadsIdx !== -1 ? parseInt(parseNumberCell(row[leadsIdx])) || 0 : 0;
+    const cpl = cplIdx !== -1 ? parseNumberCell(row[cplIdx]) : (leads > 0 ? +(amountSpent / leads).toFixed(2) : 0);
+    const impressions = imprIdx !== -1 ? parseInt(parseNumberCell(row[imprIdx])) || 0 : 0;
+    const clicks = clicksIdx !== -1 ? parseInt(parseNumberCell(row[clicksIdx])) || 0 : 0;
+    const budget = budgetIdx !== -1 ? parseNumberCell(row[budgetIdx]) : 0;
+    
+    const cplString = (leads > 0) ? `CPL: €${cpl}` : 'CPL: N/A (Leads = 0)';
+
+    const prompt = `You are a team of marketing, targeting and sales specialists with experience at Meta, OpenAI, Amazon and Pixar.
+I am your client in Portugal selling modular concrete fences with delivery across Portugal.
+Based on the following marketing data for the last 7 days, provide a concise 2–3 sentence recommendation to increase relevant leads and decrease CPL. Mention one tactical change and one targeting/creative suggestion when applicable. Tell me in exact numbers how i can increase or decrease my campaign budget to reduce CPL and increase leads amount.
+
+Campaign Name: ${campaignName}
+Ad Name: ${adName}
+Leads: ${leads}
+${cplString}
+Amount Spent: €${amountSpent}
+Impressions: ${impressions}
+Clicks (all): ${clicks}
+Budget: €${budget}
+
+Recommendation:`;
+
+    let recommendation = '';
+    
+    try {
+      const payload = {
+        model: MODEL_NAME,
+        messages: [{ role: "user", content: prompt }],
+        temperature: 0.7,
+        max_tokens: 150
+      };
+
+      const res = UrlFetchApp.fetch(OPENAI_API_URL, {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { 'Authorization': `Bearer ${OPENAI_API_KEY}` },
+        muteHttpExceptions: true,
+        payload: JSON.stringify(payload)
+      });
+
+      const code = res.getResponseCode();
+      const body = res.getContentText();
+
+      if (code !== 200) {
+        Logger.log(`❌ Строка ${rowNum} (${campaignName}) - OpenAI HTTP ${code}: ${body}`);
+        recommendation = `Error ${code} (See logs)`;
+      } else {
+        const responseData = JSON.parse(body);
+        recommendation = responseData?.choices?.[0]?.message?.content || "No recommendation generated";
+      }
+
+      summariesToUpdate.push([recommendation.trim()]);
+      Logger.log(`✅ Строка ${rowNum} (${campaignName}): summary успешно добавлен.`);
+      
+      Utilities.sleep(SLEEP_TIME_MS); 
+      
+    } catch (err) {
+      Logger.log(`❌ Ошибка строки ${rowNum} (${campaignName}): ${err.message}`);
+      summariesToUpdate.push([`Error: ${err.message}`]);
+      Utilities.sleep(SLEEP_TIME_MS);
+    }
+  }
+
+  // 7. Пакетная запись результатов
+  if (summariesToUpdate.length > 0) {
+      sheet.getRange(2, newColIndex, summariesToUpdate.length, 1).setValues(summariesToUpdate);
+  }
+
+  Logger.log('AI summaries generation finished.');
+}
+
+// ------------------------------------------
+// ----------------- Триггер -----------------
+// ------------------------------------------
+
+function createWeeklyTrigger() {
+  const triggers = ScriptApp.getProjectTriggers();
+  for (const t of triggers) {
+    if (t.getHandlerFunction() === 'generateAISummariesChatGPT') {
+      ScriptApp.deleteTrigger(t);
+    }
+  }
+
+  ScriptApp.newTrigger('generateAISummariesChatGPT')
+           .timeBased()
+           .everyWeeks(1)
+           .onWeekDay(ScriptApp.WeekDay.MONDAY)
+           .atHour(7)
+           .nearMinute(30)
+           .create();
+
+  Logger.log('Weekly trigger created for generateAISummariesChatGPT at ~07:30 UTC on Monday');
+}
